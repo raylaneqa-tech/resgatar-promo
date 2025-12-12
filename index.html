@@ -1,0 +1,192 @@
+<!doctype html>
+<html lang="pt-BR">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1" />
+  <title>Cobrança PIX — Resgatar</title>
+  <style>
+    :root{--bg:#f6f7fb;--card:#fff;--accent:#0a58ca;--muted:#666}
+    *{box-sizing:border-box;font-family:Inter,system-ui,Arial,Helvetica,sans-serif}
+    body{margin:0;background:var(--bg);color:#111}
+    .container{max-width:900px;margin:28px auto;padding:16px}
+    h1{margin:0 0 12px;font-size:22px}
+    .card{background:var(--card);padding:16px;border-radius:8px;box-shadow:0 1px 4px rgba(11,15,30,0.04);margin-bottom:16px}
+    .card.small{max-height:160px;overflow:auto}
+    label{display:block;margin:8px 0;font-size:14px}
+    input[type="text"],textarea{width:100%;padding:8px;border:1px solid #d7dce8;border-radius:6px;font-size:14px}
+    textarea{resize:vertical}
+    .buttons{display:flex;gap:8px;margin-top:8px;flex-wrap:wrap}
+    button{background:var(--accent);color:white;border:none;padding:10px 12px;border-radius:6px;cursor:pointer}
+    button.secondary{background:#6c757d}
+    button:active{transform:translateY(1px)}
+    .qrcode{margin:12px 0;display:flex;align-items:center;justify-content:center;padding:8px}
+    .payload{background:#f1f3f8;padding:8px;border-radius:6px;overflow:auto}
+    .note{font-size:13px;color:var(--muted)}
+    .qcontrols{display:flex;gap:8px;flex-wrap:wrap}
+    footer{margin-top:8px;color:var(--muted);font-size:13px}
+    #log{background:#111;color:#fff;padding:8px;border-radius:6px;min-height:40px}
+  </style>
+  <!-- QRCode.js CDN -->
+  <script src="https://cdnjs.cloudflare.com/ajax/libs/qrcodejs/1.0.0/qrcode.min.js"></script>
+</head>
+<body>
+  <main class="container">
+    <h1>Cobrança PIX — Resgatar</h1>
+
+    <section class="card">
+      <h2>Pagamento</h2>
+      <p>Taxa: <strong>R$ <span id="amountLabel">20,00</span></strong></p>
+
+      <label>Chave Pix (opcional, para gerar novo payload):
+        <input id="pixKeyInput" type="text" placeholder="ex: chave@dominio.com ou UUID" />
+      </label>
+
+      <label>Nome do favorecido:
+        <input id="merchantName" type="text" value="DAVI J DE O JUNIOR" />
+      </label>
+
+      <label>Cidade:
+        <input id="merchantCity" type="text" value="SAO PAULO" />
+      </label>
+
+      <div class="buttons">
+        <button id="buildFromFields">Gerar payload a partir dos campos</button>
+        <button id="useRawPayload" class="secondary">Usar payload pronto</button>
+      </div>
+    </section>
+
+    <section class="card">
+      <h2>Payload (EMV)</h2>
+      <textarea id="rawPayload" rows="4">00020101021126580014br.gov.bcb.pix013678705770-8ced-4c7a-8aab-2c6dc4c05d8b5204000053039865802BR5918DAVI J DE O JUNIOR6009SAO PAULO62070503***6304550E</textarea>
+      <div class="note">Edite se precisar. Clique em "Usar payload pronto" para gerar o QR.</div>
+    </section>
+
+    <section class="card">
+      <h2>QR Code</h2>
+      <div id="qrcode" class="qrcode"></div>
+      <div class="qcontrols">
+        <button id="downloadQR">Baixar QR (PNG)</button>
+        <button id="copyPayload">Copiar payload</button>
+      </div>
+      <pre id="payloadDisplay" class="payload"></pre>
+    </section>
+
+    <section class="card small">
+      <h3>Logs / Erros</h3>
+      <pre id="log"></pre>
+    </section>
+
+    <footer>
+      <small>Mock estático — apenas gera o QR/payload. Para confirmar recebimentos, integre seu backend com o PSP.</small>
+    </footer>
+  </main>
+
+  <script>
+    (function(){
+      const qrcodeEl = document.getElementById('qrcode');
+      const rawPayloadEl = document.getElementById('rawPayload');
+      const payloadDisplay = document.getElementById('payloadDisplay');
+      const logEl = document.getElementById('log');
+      const pixKeyInput = document.getElementById('pixKeyInput');
+      const merchantName = document.getElementById('merchantName');
+      const merchantCity = document.getElementById('merchantCity');
+      const amountLabel = document.getElementById('amountLabel');
+
+      function log(msg){ logEl.textContent = (new Date()).toLocaleTimeString() + ' — ' + msg + '\n' + logEl.textContent; }
+
+      // CRC16-CCITT (XModem)
+      function crc16(str){
+        const poly = 0x1021;
+        let crc = 0xFFFF;
+        for(let i=0;i<str.length;i++){
+          crc ^= (str.charCodeAt(i) << 8);
+          for(let j=0;j<8;j++){
+            crc = (crc & 0x8000) ? ((crc << 1) ^ poly) : (crc << 1);
+            crc &= 0xFFFF;
+          }
+        }
+        return crc;
+      }
+      function hex16(crc){ return crc.toString(16).toUpperCase().padStart(4,'0'); }
+      function tlv(tag, value){ const len = String(value.length).padStart(2,'0'); return tag + len + value; }
+
+      function buildPayload({pixKey, amount, merchant, city, txid}){
+        let payload = '';
+        payload += tlv('00','01');
+        const gui = tlv('00','br.gov.bcb.pix');
+        const key = tlv('01', String(pixKey));
+        const mai = gui + key;
+        payload += tlv('26', mai);
+        payload += tlv('52','0000');
+        payload += tlv('53','986');
+        if(amount){
+          const amt = parseFloat(String(amount).replace(',','.')).toFixed(2);
+          payload += tlv('54', String(amt));
+        }
+        payload += tlv('58','BR');
+        payload += tlv('59', String(merchant).substring(0,25));
+        payload += tlv('60', String(city).substring(0,15));
+        const adf = tlv('05', String(txid || '***'));
+        payload += tlv('62', adf);
+        payload += '6304';
+        const crc = crc16(payload);
+        payload += hex16(crc);
+        return payload;
+      }
+
+      function clearQR(){ qrcodeEl.innerHTML = ''; payloadDisplay.textContent = ''; }
+
+      function generateQRCode(payload){
+        clearQR();
+        payloadDisplay.textContent = payload;
+        new QRCode(qrcodeEl, { text: payload, width: 320, height: 320, colorDark : "#000000", colorLight : "#ffffff", correctLevel : QRCode.CorrectLevel.M });
+        log('QR gerado.');
+      }
+
+      document.getElementById('useRawPayload').addEventListener('click', function(){
+        const p = rawPayloadEl.value.trim();
+        if(!p){ alert('Cole o payload no campo acima.'); return log('Payload vazio.'); }
+        generateQRCode(p);
+      });
+
+      document.getElementById('buildFromFields').addEventListener('click', function(){
+        const key = pixKeyInput.value.trim();
+        const merchant = merchantName.value.trim() || 'NOME';
+        const city = merchantCity.value.trim() || 'CIDADE';
+        const amount = (amountLabel.textContent || '20,00').replace(',', '.');
+        if(!key){ alert('Preencha a chave Pix para montar o payload.'); return; }
+        const payload = buildPayload({pixKey: key, amount, merchant, city, txid: '***'});
+        rawPayloadEl.value = payload;
+        generateQRCode(payload);
+        log('Payload montado a partir dos campos.');
+      });
+
+      document.getElementById('copyPayload').addEventListener('click', function(){
+        const text = payloadDisplay.textContent || rawPayloadEl.value;
+        if(!text) return alert('Nenhum payload disponível.');
+        navigator.clipboard.writeText(text).then(()=> { log('Payload copiado.'); alert('Payload copiado.'); }).catch(()=> { alert('Não foi possível copiar automaticamente.'); });
+      });
+
+      document.getElementById('downloadQR').addEventListener('click', function(){
+        const img = qrcodeEl.querySelector('img');
+        const canvas = qrcodeEl.querySelector('canvas');
+        let dataUrl = null;
+        if(img) dataUrl = img.src;
+        else if(canvas) dataUrl = canvas.toDataURL('image/png');
+        if(!dataUrl) return alert('QR ainda não gerado.');
+        const a = document.createElement('a'); a.href = dataUrl; a.download = 'pix_qr.png'; document.body.appendChild(a); a.click(); a.remove();
+        log('Download do QR iniciado.');
+      });
+
+      // inicializa com payload já preenchido
+      (function init(){
+        try {
+          const p = rawPayloadEl.value.trim();
+          if(p) generateQRCode(p);
+          log('Inicializado.');
+        } catch (e) { log('Erro init: ' + e.message); }
+      })();
+    })();
+  </script>
+</body>
+</html>
